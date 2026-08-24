@@ -9,6 +9,7 @@ on:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,6 +20,10 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # unit-tests needs lint to pass first so that code-style failures block the
+    # entire pipeline before any compute-heavy test runs are started.
+    needs: [lint]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,6 +34,10 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # build needs lint so that we never compile code that violates style rules;
+    # it runs in parallel with unit-tests to keep the pipeline fast.
+    needs: [lint]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -36,32 +45,65 @@ jobs:
           node-version: '20'
       - run: npm ci
       - run: npm run build
-      # Problem 4: no upload-artifact step — dist/ is never saved
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          # Name must match exactly what integration-tests downloads below.
+          name: app-build
+          path: dist/
 
   integration-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # integration-tests needs build because the test suite verifies that
+    # dist/api.js exists; without the build artifact this job always fails.
+    needs: [build]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       - run: npm ci
-      # Problem 2: no download-artifact — dist/ does not exist on this machine
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          # Name must match exactly what the build job uploaded above.
+          name: app-build
+          path: dist/
       - run: npm run test:integration
 
   deploy-staging:
     runs-on: ubuntu-latest
-    # Problem 3: no if condition — runs on every branch
+    timeout-minutes: 15
+    # deploy-staging needs both unit-tests and integration-tests so that a
+    # staging deployment only happens when every quality gate has passed.
+    needs: [unit-tests, integration-tests]
+    # Only deploy to staging when commits land on main; feature branches must
+    # not affect the shared staging environment.
+    if: github.ref == 'refs/heads/main'
     steps:
       - run: echo "Deploying to staging environment"
 
   deploy-production:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # deploy-production needs deploy-staging to enforce the staging-first safety
+    # gate: production is never updated without staging being validated first.
+    needs: [deploy-staging]
+    # Production deployments are strictly gated to the main branch to prevent
+    # accidental releases from feature branches or PRs.
+    if: github.ref == 'refs/heads/main'
     steps:
       - run: echo "Deploying to production environment"
 
   notify:
     runs-on: ubuntu-latest
-    # Problem 6: no if: always() — skipped when upstream fails
+    timeout-minutes: 5
+    # notify needs deploy-staging and deploy-production so it fires after the
+    # full pipeline has attempted to complete — success or failure.
+    needs: [deploy-staging, deploy-production]
+    # always() ensures the notification is sent even when upstream jobs fail or
+    # are skipped; without this the team never learns about pipeline failures.
+    if: always()
     steps:
       - run: echo "Pipeline notification sent"
